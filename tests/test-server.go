@@ -11,13 +11,14 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/ohsu-comp-bio/funnel/config"
-	"github.com/ohsu-comp-bio/funnel/plugins/proto"
-	"github.com/ohsu-comp-bio/funnel/plugins/shared"
+	"github.com/calypr/funnel/api/config"
+	proto "github.com/calypr/funnel/api/plugin"
+	"github.com/hashicorp/go-hclog"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
 var (
+	logger  = hclog.Default()
 	csvFile = flag.String("users-csv", "example-users.csv", "Path to the CSV file containing user tokens")
 )
 
@@ -107,12 +108,12 @@ func tokenHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if config != nil && authPass == 1 {
-		shared.Logger.Debug("Found token for user:", user, "config Key:", config.AmazonS3.AWSConfig.Key)
+		logger.Debug("Found token for user:", user, "config Key:", config.AmazonS3.AWSConfig.Key)
 		receivedData.Config.AmazonS3.AWSConfig.Key = config.AmazonS3.AWSConfig.Key
 		receivedData.Config.AmazonS3.AWSConfig.Secret = config.AmazonS3.AWSConfig.Secret
 		encodeResponse(w, &proto.JobResponse{Code: http.StatusOK, Config: receivedData.Config, Task: receivedData.Task})
 	} else {
-		shared.Logger.Warn("User not authorized:", user)
+		logger.Warn("User not authorized:", user)
 		encodeResponse(w, &proto.JobResponse{Code: http.StatusUnauthorized, Message: "User not authorized", Config: receivedData.Config, Task: receivedData.Task})
 	}
 }
@@ -122,7 +123,7 @@ func encodeResponse(w http.ResponseWriter, resp *proto.JobResponse) {
 	marshalOptions := protojson.MarshalOptions{} // You can customize options if needed
 	responseBody, err := marshalOptions.Marshal(resp)
 	if err != nil {
-		shared.Logger.Error("Error marshaling protojson response:", err)
+		logger.Error("Error marshaling protojson response:", err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}

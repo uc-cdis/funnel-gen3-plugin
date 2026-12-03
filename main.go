@@ -3,22 +3,30 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 
-	"github.com/ohsu-comp-bio/funnel/config"
-	"github.com/ohsu-comp-bio/funnel/plugins/proto"
-	"github.com/ohsu-comp-bio/funnel/plugins/shared"
-	"github.com/ohsu-comp-bio/funnel/tes"
+	"github.com/hashicorp/go-hclog"
+	goplugin "github.com/hashicorp/go-plugin"
+
+	"github.com/calypr/funnel/api/config"
+	proto "github.com/calypr/funnel/api/plugin"
+	"github.com/calypr/funnel/api/tes"
 )
 
 func run(params map[string]string, header map[string]*proto.StringList,
 	config *config.Config, task *tes.Task,
 	taskType proto.Type, dir string) (string, error) {
 
-	m := &shared.Manager{}
-	defer m.Close()
-	authorize, err := m.Client(dir)
+	client, err := startPluginClient(dir)
 	if err != nil {
-		return "", fmt.Errorf("failed to get client: %w", err)
+		return "", err
+	}
+	defer client.Kill()
+
+	authorize, err := dispenseAuthorize(client)
+	if err != nil {
+		return "", err
 	}
 
 	resp, err := authorize.PluginAction(params, header, config, task, taskType)
@@ -27,6 +35,42 @@ func run(params map[string]string, header map[string]*proto.StringList,
 	}
 
 	return resp.String(), nil
+}
+
+func startPluginClient(dir string) (*goplugin.Client, error) {
+	binaries, err := goplugin.Discover("*", filepath.Clean(dir))
+	if err != nil {
+		return nil, fmt.Errorf("failed to discover plugins: %w", err)
+	}
+	if len(binaries) == 0 {
+		return nil, fmt.Errorf("no plugins found in %s", dir)
+	}
+
+	return goplugin.NewClient(&goplugin.ClientConfig{
+		HandshakeConfig:  proto.Handshake,
+		Plugins:          proto.PluginMap,
+		Logger:           hclog.New(&hclog.LoggerOptions{Name: "plugin", Level: hclog.Trace}),
+		Cmd:              exec.Command(binaries[0]),
+		AllowedProtocols: []goplugin.Protocol{goplugin.ProtocolNetRPC, goplugin.ProtocolGRPC},
+	}), nil
+}
+
+func dispenseAuthorize(client *goplugin.Client) (proto.Authorize, error) {
+	rpcClient, err := client.Client()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get client: %w", err)
+	}
+
+	raw, err := rpcClient.Dispense("authorize")
+	if err != nil {
+		return nil, fmt.Errorf("failed to dispense plugin: %w", err)
+	}
+
+	authorize, ok := raw.(proto.Authorize)
+	if !ok {
+		return nil, fmt.Errorf("plugin %T does not implement Authorize", raw)
+	}
+	return authorize, nil
 }
 
 func main() {
@@ -43,7 +87,7 @@ func main() {
 	}
 
 	headers := map[string]*proto.StringList{}
-	config := config.DefaultConfig()
+	config := &config.Config{}
 	var task *tes.Task
 	var taskType proto.Type
 

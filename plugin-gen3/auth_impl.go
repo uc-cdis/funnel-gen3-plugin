@@ -1,29 +1,41 @@
 package main
 
 import (
-	"encoding/gob"
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
-	"github.com/ohsu-comp-bio/funnel/config"
-	"github.com/ohsu-comp-bio/funnel/plugins/proto"
-	"github.com/ohsu-comp-bio/funnel/plugins/shared"
+	"github.com/calypr/funnel/api/config"
+	proto "github.com/calypr/funnel/api/plugin"
 
+	"github.com/calypr/funnel/api/tes"
+	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-plugin"
-	"github.com/ohsu-comp-bio/funnel/tes"
+	"google.golang.org/protobuf/types/known/structpb"
 )
+
+// logger writes JSON to stderr, which go-plugin forwards to the Funnel host's log.
+var logger = hclog.New(&hclog.LoggerOptions{
+	Level:      hclog.Info,
+	Output:     os.Stderr,
+	JSONFormat: true,
+})
+
+// s3FilesFilesystemIDPlaceholder is replaced with the user's S3 Files filesystem ID
+// in every string of Kubernetes.Storage (for example a CSI PV template's
+// spec.csi.volumeHandle). Funnel v0.12+ no longer has a dedicated config field.
+const s3FilesFilesystemIDPlaceholder = "__S3FILES_FILESYSTEM_ID__"
 
 type Authorize struct{}
 
 type StorageInfoResponse struct {
 	Bucket              string `json:"bucket"`
 	Region              string `json:"region"`
-	S3FilesFilesystemId string `json:"s3files_filesystem_id"`
+	S3FilesFilesystemID string `json:"s3files_filesystem_id"`
 }
 
 func errorResponse(code int64, msg string) (*proto.JobResponse, error) {
@@ -91,7 +103,7 @@ func (a Authorize) PluginAction(params map[string]string, headers map[string]*pr
 	if err != nil {
 		return errorResponse(http.StatusInternalServerError, fmt.Errorf("could not parse '%s' response body: %w", url, err).Error())
 	}
-	shared.Logger.Info("User's storage", "Bucket", storageInfoResponse.Bucket, "Region", storageInfoResponse.Region, "S3FilesFilesystemId", storageInfoResponse.S3FilesFilesystemId)
+	logger.Info("User's storage", "Bucket", storageInfoResponse.Bucket, "Region", storageInfoResponse.Region, "S3FilesFilesystemId", storageInfoResponse.S3FilesFilesystemID)
 
 	// generate and return the worker configuration
 	configuration.AmazonS3.Disabled = true
@@ -105,13 +117,7 @@ func (a Authorize) PluginAction(params map[string]string, headers map[string]*pr
 			Region:   storageInfoResponse.Region,
 		},
 	}
-	if storageInfoResponse != nil && storageInfoResponse.S3FilesFilesystemId != "" {
-		configuration.Kubernetes.S3FilesFilesystemId = storageInfoResponse.S3FilesFilesystemId
-	} else {
-		// Explicitly wipe out any residual value from previous runs
-		configuration.Kubernetes.S3FilesFilesystemId = ""
-	}
-	shared.Logger.Info("Configuration", "S3FilesFilesystemId", configuration.Kubernetes.S3FilesFilesystemId)
+	applyS3FilesFilesystemID(configuration.Kubernetes, storageInfoResponse.S3FilesFilesystemID)
 
 	// parse internal tags into the appropriate configuration
 	nodeSelector, ok := task.Tags["_NODE_SELECTOR"]
@@ -122,7 +128,7 @@ func (a Authorize) PluginAction(params map[string]string, headers map[string]*pr
 			return errorResponse(http.StatusInternalServerError, fmt.Sprintf("invalid _NODE_SELECTOR format: '%s'", nodeSelector))
 		}
 		configuration.Kubernetes.NodeSelector = map[string]string{key: value}
-		shared.Logger.Info("Configuration", "NodeSelector", configuration.Kubernetes.NodeSelector)
+		logger.Info("Configuration", "NodeSelector", configuration.Kubernetes.NodeSelector)
 	}
 	tolerations, ok := task.Tags["_TOLERATIONS"]
 	if ok {
@@ -149,24 +155,94 @@ func (a Authorize) PluginAction(params map[string]string, headers map[string]*pr
 				Effect:   res["Effect"],
 			},
 		}
-		shared.Logger.Info("Configuration", "Tolerations", configuration.Kubernetes.Tolerations)
+		logger.Info("Configuration", "Tolerations", configuration.Kubernetes.Tolerations)
 	}
 
 	return &proto.JobResponse{Code: http.StatusOK, Config: configuration, Task: task}, nil
 }
 
 func main() {
-	log.Println("Server: registering gob types")
-	gob.Register(&config.TimeoutConfig_Duration{})
-	gob.Register(&config.TimeoutConfig_Disabled{})
-
 	plugin.Serve(&plugin.ServeConfig{
-		HandshakeConfig: shared.Handshake,
+		HandshakeConfig: proto.Handshake,
 		Plugins: map[string]plugin.Plugin{
-			"authorize": &shared.AuthorizePlugin{Impl: &Authorize{}},
+			"authorize": &proto.AuthorizePlugin{Impl: &Authorize{}},
 		},
 
 		// A non-nil value here enables gRPC serving for this plugin...
 		GRPCServer: plugin.DefaultGRPCServer,
 	})
+}
+
+// applyS3FilesFilesystemID fills the user's filesystem ID into the Kubernetes
+// storage templates. Templates that need an ID the user doesn't have are dropped,
+// so Funnel falls back to its legacy PVTemplate/PVCTemplate behavior.
+func applyS3FilesFilesystemID(k8s *config.Kubernetes, filesystemID string) {
+	userHasFilesystem := filesystemID != ""
+
+	if k8s == nil || k8s.Storage == nil {
+		if userHasFilesystem {
+			logger.Warn("User has an S3 Files filesystem ID but Kubernetes.Storage is not configured; ignoring it", "S3FilesFilesystemId", filesystemID)
+		}
+		return
+	}
+
+	templates := storageTemplates(k8s.Storage)
+	placeholders := countPlaceholders(templates)
+
+	switch {
+	case placeholders == 0:
+		if userHasFilesystem {
+			logger.Warn("Kubernetes.Storage has no S3 Files filesystem ID placeholder", "placeholder", s3FilesFilesystemIDPlaceholder)
+		}
+	case !userHasFilesystem:
+		logger.Info("User has no S3 Files filesystem ID; using legacy Kubernetes storage")
+		k8s.Storage = nil
+	default:
+		replacePlaceholders(templates, filesystemID)
+		logger.Info("Configuration", "S3FilesFilesystemId", filesystemID, "replacements", placeholders)
+	}
+}
+
+func storageTemplates(st *config.KubernetesStorage) []*structpb.Struct {
+	var templates []*structpb.Struct
+	templates = append(templates, st.Volumes...)
+	templates = append(templates, st.VolumeMounts...)
+	templates = append(templates, st.VolumeClaimTemplates...)
+	templates = append(templates, st.PersistentVolumeTemplates...)
+	return templates
+}
+
+func countPlaceholders(templates []*structpb.Struct) int {
+	count := 0
+	forEachTemplateString(templates, func(s *structpb.Value_StringValue) {
+		count += strings.Count(s.StringValue, s3FilesFilesystemIDPlaceholder)
+	})
+	return count
+}
+
+func replacePlaceholders(templates []*structpb.Struct, filesystemID string) {
+	forEachTemplateString(templates, func(s *structpb.Value_StringValue) {
+		s.StringValue = strings.ReplaceAll(s.StringValue, s3FilesFilesystemIDPlaceholder, filesystemID)
+	})
+}
+
+func forEachTemplateString(templates []*structpb.Struct, visit func(*structpb.Value_StringValue)) {
+	for _, template := range templates {
+		walkStrings(structpb.NewStructValue(template), visit)
+	}
+}
+
+func walkStrings(v *structpb.Value, visit func(*structpb.Value_StringValue)) {
+	switch kind := v.GetKind().(type) {
+	case *structpb.Value_StringValue:
+		visit(kind)
+	case *structpb.Value_StructValue:
+		for _, field := range kind.StructValue.GetFields() {
+			walkStrings(field, visit)
+		}
+	case *structpb.Value_ListValue:
+		for _, item := range kind.ListValue.GetValues() {
+			walkStrings(item, visit)
+		}
+	}
 }
