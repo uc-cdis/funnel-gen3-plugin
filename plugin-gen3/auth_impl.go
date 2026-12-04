@@ -115,6 +115,9 @@ func (a Authorize) PluginAction(params map[string]string, headers map[string]*pr
 			Secret:   "N/A",
 			Bucket:   storageInfoResponse.Bucket,
 			Region:   storageInfoResponse.Region,
+			MountedRead: &config.S3MountedRead{
+				Volume: "workspace",
+			},
 		},
 	}
 	applyS3FilesFilesystemID(configuration.Kubernetes, storageInfoResponse.S3FilesFilesystemID)
