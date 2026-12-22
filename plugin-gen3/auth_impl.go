@@ -119,7 +119,8 @@ func (a Authorize) PluginAction(params map[string]string, headers map[string]*pr
 				Volume: "workspace",
 			},
 			MountedWrite: &config.S3MountedWrite{
-				Volume: "workspace",
+				Volume:               "workspace",
+				SkipPublicationCheck: true,
 			},
 		},
 	}

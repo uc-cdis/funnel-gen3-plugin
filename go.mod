@@ -22,3 +22,8 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261104224025-d1e00e9f33ab // indirect
 	google.golang.org/grpc v1.85.0 // indirect
 )
+
+// TODO: Remove this replace once the uc-cdis/funnel calypr-v0.12.3 changes
+// (e.g. S3MountedWrite.SkipPublicationCheck) are released in calypr/funnel.
+// Go pins branches to a commit; run `make update-funnel` to move to the branch's latest commit.
+replace github.com/calypr/funnel => github.com/uc-cdis/funnel v0.12.3-0.20261222174423-323f03e0a1d0

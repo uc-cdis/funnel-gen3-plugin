@@ -12,7 +12,10 @@ VERSION_LDFLAGS=\
 
 DIR = build
 
-.PHONY: all build clean tests
+FUNNEL_FORK = github.com/uc-cdis/funnel
+FUNNEL_FORK_BRANCH = calypr-v0.12.3
+
+.PHONY: all build clean tests update-funnel
 
 all: build tests
 
@@ -29,6 +32,11 @@ build:
 tests:
 	# Build test server
 	go build -o $(DIR)/test-server ./tests/test-server.go
+
+# Point the Funnel replace in go.mod at the latest commit of the fork branch
+update-funnel:
+	go mod edit -replace=github.com/calypr/funnel=$(FUNNEL_FORK)@$(FUNNEL_FORK_BRANCH)
+	go mod tidy
 
 # Build binaries for all OS/Architectures
 snapshot: release-dep
